@@ -69,8 +69,16 @@
 
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
 <script>
-const MODEL_URL = 'https://tfhub.dev/google/tfjs-model/yamnet/tfjs/1';
-const CLASS_MAP_URL = 'https://storage.googleapis.com/audioset/yamnet/yamnet_class_map.csv';
+// כמה מקורות אפשריים למודל ולרשימת הקטגוריות, מנסים לפי הסדר עד שאחד עובד
+const MODEL_SOURCES = [
+  { url: 'https://storage.googleapis.com/tfhub-tfjs-modules/google/tfjs-model/yamnet/tfjs/1/model.json', opts: {} },
+  { url: 'https://tfhub.dev/google/tfjs-model/yamnet/tfjs/1', opts: { fromTFHub: true } },
+  { url: 'https://www.kaggle.com/models/google/yamnet/tfJs/tfjs/1', opts: { fromTFHub: true } },
+];
+const CLASS_MAP_URLS = [
+  'https://raw.githubusercontent.com/tensorflow/models/master/research/audioset/yamnet/yamnet_class_map.csv',
+  'https://storage.googleapis.com/audioset/yamnet/yamnet_class_map.csv',
+];
 const IDB_KEY = 'indexeddb://yamnet-v1';
 const TARGET_SR = 16000;
 const WIN = 15600;          // 0.975 שניות ב-16kHz, חלון הקלט של YAMNet
@@ -125,26 +133,64 @@ function parseClassMap(text){
   return names;
 }
 
+const hostOf = u => { try{ return new URL(u).host; }catch(_){ return u; } };
+
 async function loadModel(){
+  const fails = [];
   try{
+    if (typeof tf === 'undefined') throw new Error('ספריית TensorFlow.js לא נטענה (cdn.jsdelivr.net)');
     setStatus('טוען מודל YAMNet… (בפעם הראשונה כמה שניות)');
     await tf.ready();
-    const csv = await (await fetch(CLASS_MAP_URL)).text();
+
+    // 1. רשימת הקטגוריות
+    let csv = null;
+    for (const u of CLASS_MAP_URLS){
+      try{
+        const r = await fetch(u);
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        csv = await r.text(); break;
+      }catch(e){ fails.push('קטגוריות @ ' + hostOf(u) + ': ' + (e.message || e)); }
+    }
+    if (!csv) throw new Error('לא הצלחתי לטעון את רשימת הקטגוריות');
     classNames = parseClassMap(csv);
+
+    // 2. המודל: קודם מהמטמון המקומי, אחרת מהרשת
     try{
-      model = await tf.loadGraphModel(IDB_KEY);          // מהמטמון המקומי, עובד גם בלי אינטרנט
+      model = await tf.loadGraphModel(IDB_KEY);
     }catch(_){
-      model = await tf.loadGraphModel(MODEL_URL, {fromTFHub:true});
+      for (const s of MODEL_SOURCES){
+        try{
+          setStatus('מוריד מודל מ-' + hostOf(s.url) + '…');
+          model = await tf.loadGraphModel(s.url, s.opts);
+          break;
+        }catch(e){ fails.push('מודל @ ' + hostOf(s.url) + ': ' + (e.message || e)); }
+      }
+      if (!model) throw new Error('לא הצלחתי להוריד את המודל משום מקור');
       try{ await model.save(IDB_KEY); }catch(_){}
     }
+
     // חימום
     tf.tidy(() => model.predict(tf.zeros([WIN])));
     ema = new Float32Array(classNames.length);
     setStatus('מוכן. לחץ על "התחל להקשיב".');
     btn.disabled = false;
   }catch(e){
-    console.error(e);
-    setStatus('טעינת המודל נכשלה: ' + (e.message || e) + ' · בדוק חיבור לאינטרנט ורענן.', true);
+    console.error(e, fails);
+    statusEl.className = 'err';
+    statusEl.innerHTML = '';
+    const t = document.createElement('div');
+    t.textContent = 'טעינת המודל נכשלה: ' + (e.message || e);
+    statusEl.appendChild(t);
+    fails.forEach(f => {
+      const d = document.createElement('div');
+      d.style.cssText = 'font-size:12px;margin-top:6px;direction:ltr;text-align:left;word-break:break-all';
+      d.textContent = f;
+      statusEl.appendChild(d);
+    });
+    const b = document.createElement('button');
+    b.textContent = 'נסה שוב'; b.style.cssText = 'margin-top:10px;padding:10px;font-size:15px';
+    b.onclick = () => { statusEl.className = ''; model = null; loadModel(); };
+    statusEl.appendChild(b);
   }
 }
 
