@@ -62,17 +62,20 @@
 
   <div id="status">טוען מודל…</div>
 
-  <div class="tip" style="margin-bottom:-6px">בחר מודל לניתוח:</div>
+  <div class="tip" style="margin-bottom:-6px">מודלים לניתוח הקלטה או קובץ (אפשר לסמן כמה):</div>
   <div class="seg" id="modelSel">
-    <label class="on"><input type="radio" name="model" value="yamnet" checked>YAMNet<small>🎤 מיקרופון · 📁 קובץ</small></label>
-    <label><input type="radio" name="model" value="ast">AST<small>📁 קובץ בלבד</small></label>
-    <label><input type="radio" name="model" value="clap">CLAP<small>📁 קובץ בלבד</small></label>
+    <label class="on"><input type="checkbox" value="yamnet" checked>YAMNet<small>מהיר · גם האזנה חיה</small></label>
+    <label class="on"><input type="checkbox" value="ast" checked>AST<small>מדויק יותר · איטי</small></label>
+    <label class="on"><input type="checkbox" value="clap" checked>CLAP<small>לפי רשימת כלים</small></label>
   </div>
-  <div class="tip" id="micNote" style="display:none">🎤 המיקרופון החי זמין רק עם YAMNet. כדי להאזין חי, בחר YAMNet.</div>
 
   <div class="btnrow">
-    <button id="toggle" disabled>התחל להקשיב</button>
+    <button id="toggle" disabled hidden>🎤 האזנה חיה</button>
     <button id="reset" style="flex:0 0 auto;padding:16px 18px;font-size:16px;background:var(--card);color:var(--text)">אפס</button>
+  </div>
+
+  <div class="btnrow">
+    <button id="rec">⏺ הקלט קטע ונתח (עד 10 שניות)</button>
   </div>
 
   <div class="btnrow">
@@ -80,8 +83,7 @@
   </div>
   <input type="file" id="file" accept="audio/*,video/*" hidden>
   <div class="tip">
-    🎤 <b>מיקרופון (חי):</b> YAMNet בלבד<br>
-    📁 <b>קובץ אודיו או וידאו:</b> המודל שבחרת, ואפשר להוסיף אחריו גם את האחרים
+    ⏺ <b>הקלטה מהמיקרופון</b> (עד 10 שניות, אפשר לעצור מוקדם) או 📁 <b>קובץ</b>: האפליקציה מנתחת את הקטע כולו עם כל המודלים שסימנת למעלה
   </div>
 
   <div class="meter"><div id="level"></div></div>
@@ -146,11 +148,15 @@ const $ = id => document.getElementById(id);
 const statusEl = $('status'), btn = $('toggle'), listEl = $('list'), levelEl = $('level');
 
 let model = null, classNames = [];
-let selModel = 'yamnet';
 const MODEL_NAMES = { yamnet: 'YAMNet', ast: 'AST', clap: 'CLAP' };
+const selInputs = Array.from(document.querySelectorAll('#modelSel input'));
+function selected(){ return selInputs.filter(i => i.checked).map(i => i.value); }
+function lockUI(b){
+  $('pick').disabled = b; $('rec').disabled = b;
+  if (b) btn.disabled = true; else syncMic();
+}
 function syncMic(){
-  btn.disabled = !model || selModel !== 'yamnet';
-  $('micNote').style.display = selModel === 'yamnet' ? 'none' : 'block';
+  btn.disabled = !model;
 }
 let ctx = null, stream = null, proc = null, src = null, timer = null;
 let ring = null, ringPos = 0, ringFilled = 0;
@@ -208,7 +214,7 @@ async function loadModel(){
     tf.tidy(() => model.predict(tf.zeros([WIN])));
     ema = new Float32Array(classNames.length);
     hold = new Float32Array(classNames.length);
-    setStatus('מוכן. לחץ על "התחל להקשיב" או בחר קובץ לניתוח.');
+    setStatus("מוכן. הקלט קטע מהמיקרופון או בחר קובץ לניתוח.");
     syncMic();
   }catch(e){
     console.error(e, fails);
@@ -337,7 +343,7 @@ async function start(){
 
   running = true;
   timer = setInterval(classify, HOP_MS);
-  btn.textContent = 'עצור'; btn.classList.add('stop');
+  btn.textContent = '⏹ עצור האזנה'; btn.classList.add('stop');
   setStatus('מקשיב…');
   try{ if ('wakeLock' in navigator) navigator.wakeLock.request('screen'); }catch(_){}
 }
@@ -345,9 +351,9 @@ async function start(){
 function stop(){
   // קודם כל מעדכנים את הממשק, כדי שהלחיצה תורגש מיד
   running = false;
-  btn.textContent = 'התחל להקשיב'; btn.classList.remove('stop');
+  btn.textContent = '🎤 האזנה חיה'; btn.classList.remove('stop');
   levelEl.style.width = '0';
-  listEl.innerHTML = '<div class="empty">עצרתי. לחץ "התחל להקשיב" כדי להמשיך</div>';
+  listEl.innerHTML = '<div class="empty">עצרתי. לחץ "האזנה חיה" כדי להמשיך</div>';
   setStatus('עצרתי. לחץ כדי להקשיב שוב.');
   try{ clearInterval(timer); }catch(_){}
   try{ proc && (proc.onaudioprocess = null); }catch(_){}
@@ -528,11 +534,35 @@ async function runYamnetFile(){
 }
 
 async function runSelected(){
-  if (selModel === 'yamnet') await runYamnetFile();
-  else if (selModel === 'ast') await runAst();
-  else await runClap();
-  setStatus('סיימתי לנתח: ' + lastName + ' · מודל: ' + MODEL_NAMES[selModel]);
-  renderFile();
+  const errs = [], ok = [];
+  for (const k of selected()){
+    try{
+      if (k === 'yamnet') await runYamnetFile();
+      else if (k === 'ast') await runAst();
+      else await runClap();
+      ok.push(MODEL_NAMES[k]);
+    }catch(e){
+      console.error(e);
+      errs.push(MODEL_NAMES[k] + ': ' + errText(e));
+    }
+    renderFile();                       // מציג תוצאות בהדרגה, מודל אחרי מודל
+  }
+  if (errs.length){
+    statusEl.className = 'err';
+    statusEl.innerHTML = '';
+    const t = document.createElement('div');
+    t.textContent = (ok.length ? 'הושלם עם ' + ok.join(', ') + '. ' : '') + 'נכשלו:';
+    statusEl.appendChild(t);
+    errs.forEach(x => {
+      const d = document.createElement('div');
+      d.style.cssText = 'font-size:12.5px;margin-top:6px;word-break:break-word';
+      d.textContent = x;
+      statusEl.appendChild(d);
+    });
+  } else {
+    statusEl.className = '';
+    setStatus('סיימתי לנתח: ' + lastName + ' · מודלים: ' + ok.join(', '));
+  }
 }
 
 function offerFallback(file, firstErr){
@@ -558,7 +588,7 @@ function offerFallback(file, firstErr){
 }
 
 async function runFallback(file){
-  $('pick').disabled = true; btn.disabled = true;
+  lockUI(true);
   listEl.innerHTML = '';
   statusEl.className = '';
   try{
@@ -571,12 +601,12 @@ async function runFallback(file){
     fileRes = null;
     setStatus('לא הצלחתי לנתח את הקובץ: ' + errText(e), true);
   }
-  $('pick').disabled = false; syncMic();
+  lockUI(false);
 }
 
 async function analyzeFile(file){
   if (running) stop();
-  $('pick').disabled = true; btn.disabled = true;
+  lockUI(true);
   listEl.innerHTML = '';
   statusEl.className = '';
   let decoded = null, decodeErr = null;
@@ -592,7 +622,7 @@ async function analyzeFile(file){
   } else {
     offerFallback(file, decodeErr);
   }
-  $('pick').disabled = false; syncMic();
+  lockUI(false);
 }
 
 function fmtMS(sec){ return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0'); }
@@ -654,7 +684,8 @@ function clapSection(){
 function renderFile(){
   const showAll = $('showAll').checked;
   const secs = { yamnet: () => yamSection(showAll), ast: () => astSection(showAll), clap: () => clapSection() };
-  const order = [selModel, ...['yamnet', 'ast', 'clap'].filter(k => k !== selModel)];
+  const sel = selected();
+  const order = [...['yamnet', 'ast', 'clap'].filter(k => sel.includes(k)), ...['yamnet', 'ast', 'clap'].filter(k => !sel.includes(k))];
   listEl.innerHTML = order.map(k => secs[k]()).join('');
 }
 
@@ -770,7 +801,7 @@ async function runClap(){
 }
 
 function setBusy(b){
-  $('pick').disabled = b; if (b) btn.disabled = true; else syncMic();
+  lockUI(b);
   listEl.querySelectorAll('[data-act]').forEach(x => x.disabled = b);
 }
 
@@ -795,19 +826,91 @@ listEl.addEventListener('input', e => {
   if (e.target && e.target.id === 'clapLabels') clapLabelsText = e.target.value;
 });
 
-document.querySelectorAll('#modelSel input').forEach(inp => inp.addEventListener('change', () => {
-  selModel = inp.value;
-  document.querySelectorAll('#modelSel label').forEach(l => l.classList.toggle('on', l.querySelector('input').checked));
-  if (selModel !== 'yamnet' && running) stop();
-  syncMic();
+selInputs.forEach(inp => inp.addEventListener('change', () => {
+  if (!selected().length) inp.checked = true;          // חייב להישאר לפחות מודל אחד
+  selInputs.forEach(i => i.closest('label').classList.toggle('on', i.checked));
   if (lastWave && !running) renderFile();
 }));
+
+// ---------- הקלטה קצרה מהמיקרופון ----------
+const REC_SEC = 10;
+const REC_LABEL = '⏺ הקלט קטע ונתח (עד 10 שניות)';
+let recState = null;
+
+async function recordMic(){
+  if (recState){ recState.finish(); return; }          // לחיצה שנייה עוצרת מוקדם
+  if (running) stop();
+  if (selected().includes('yamnet') && !model){
+    setStatus('מודל YAMNet עדיין לא נטען. חכה לסטטוס "מוכן" או בטל את הסימון שלו.', true); return;
+  }
+  let stream;
+  try{
+    stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false, noiseSuppression:false, autoGainControl:false}});
+  }catch(e){
+    setStatus('אין גישה למיקרופון. אשר הרשאה בהגדרות הדפדפן ונסה שוב.', true); return;
+  }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  const ac = new AC();
+  await ac.resume();
+  const sr = ac.sampleRate, maxS = REC_SEC * sr;
+  const src = ac.createMediaStreamSource(stream);
+  const proc = ac.createScriptProcessor(4096, 1, 1);
+  const mute = ac.createGain(); mute.gain.value = 0;
+  const chunks = []; let total = 0, finished = false;
+  const t0 = performance.now();
+  $('pick').disabled = true; btn.disabled = true;
+  statusEl.className = '';
+
+  const timerId = setInterval(() => {
+    const left = Math.max(0, REC_SEC - (performance.now() - t0) / 1000);
+    $('rec').textContent = '⏹ עצור (' + Math.ceil(left) + ')';
+    setStatus('מקליט… ' + Math.ceil(left) + ' שניות. נגן את הצליל ליד המיקרופון');
+  }, 200);
+
+  function finish(){
+    if (finished) return; finished = true;
+    clearInterval(timerId);
+    try{ proc.onaudioprocess = null; proc.disconnect(); src.disconnect(); }catch(_){}
+    try{ stream.getTracks().forEach(t => t.stop()); }catch(_){}
+    try{ ac.close(); }catch(_){}
+    recState = null;
+    $('rec').textContent = REC_LABEL;
+    if (total < sr){
+      setStatus('ההקלטה קצרה מדי (פחות משנייה). נסה שוב.', true);
+      lockUI(false); return;
+    }
+    const mono = new Float32Array(total); let o = 0;
+    for (const c of chunks){ mono.set(c, o); o += c.length; }
+    (async () => {
+      lockUI(true);
+      try{
+        await prepareWave(mono, sr, 'הקלטה מהמיקרופון', total / sr);
+        await runSelected();
+      }catch(e){
+        console.error(e);
+        setStatus('לא הצלחתי לנתח את ההקלטה: ' + errText(e), true);
+      }
+      lockUI(false);
+    })();
+  }
+  proc.onaudioprocess = e => {
+    if (finished) return;
+    const d = e.inputBuffer.getChannelData(0);
+    chunks.push(new Float32Array(d)); total += d.length;
+    if (total >= maxS) finish();
+  };
+  src.connect(proc); proc.connect(mute); mute.connect(ac.destination);
+  recState = { finish };
+  $('rec').textContent = '⏹ עצור (' + REC_SEC + ')';
+}
+$('rec').addEventListener('click', recordMic);
+
 $('pick').addEventListener('click', () => $('file').click());
 $('file').addEventListener('change', e => {
   const f = e.target.files && e.target.files[0];
   e.target.value = '';
   if (!f) return;
-  if (selModel === 'yamnet' && !model){ setStatus('מודל YAMNet עדיין לא נטען. חכה לסטטוס "מוכן" או בחר מודל אחר.', true); return; }
+  if (selected().includes('yamnet') && !model){ setStatus('מודל YAMNet עדיין לא נטען. חכה לסטטוס "מוכן" או בטל את הסימון שלו.', true); return; }
   analyzeFile(f);
 });
 

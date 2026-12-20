@@ -1,6 +1,6 @@
 // Service worker פשוט: שומר את קבצי האפליקציה כדי שייפתחו מהר ובלי רשת.
 // המודל עצמו נשמר ב-IndexedDB על ידי האפליקציה.
-const CACHE = 'instrument-id-v9';
+const CACHE = 'instrument-id-v11';
 const SHELL = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png', './icon-180.png'];
 
 self.addEventListener('install', e => {
