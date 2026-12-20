@@ -27,7 +27,7 @@
   #status{background:var(--card);border-radius:14px;padding:12px 14px;font-size:14px;color:var(--muted);min-height:44px}
   #status.err{color:var(--danger)}
   .btnrow{display:flex;gap:10px}
-  button{flex:1;border:0;border-radius:14px;padding:16px;font-size:18px;font-weight:600;
+  button{touch-action:manipulation;flex:1;border:0;border-radius:14px;padding:16px;font-size:18px;font-weight:600;
     background:linear-gradient(135deg,var(--accent),var(--accent2));color:#07111f;cursor:pointer}
   button:disabled{opacity:.45}
   button.stop{background:var(--danger);color:#fff}
@@ -84,7 +84,7 @@ const TARGET_SR = 16000;
 const WIN = 15600;          // 0.975 שניות ב-16kHz, חלון הקלט של YAMNet
 const HOP_MS = 500;
 const SMOOTH = 0.55;        // כמה משקל להיסטוריה
-const MIN_SHOW = 0.06;      // סף הצגה
+const MIN_SHOW = 0.02;      // סף הצגה (נמוך, כי YAMNet נותן לכלים ספציפיים ציונים נמוכים יחסית)
 
 // תרגום שמות AudioSet לעברית, וגם הרשימה של כלי הנגינה והקול שמוצגים כברירת מחדל
 const HE = {
@@ -222,7 +222,7 @@ async function classify(){
   try{
     const wave = resampleTo16k(latestSamples(need), ctx.sampleRate);
     let rms = 0; for (const v of wave) rms += v*v; rms = Math.sqrt(rms / wave.length);
-    levelEl.style.width = Math.min(100, rms * 400) + '%';
+    if (running) levelEl.style.width = Math.min(100, rms * 400) + '%';
 
     const scoresData = tf.tidy(() => {
       let out = model.predict(tf.tensor1d(wave));
@@ -231,29 +231,43 @@ async function classify(){
     });
     const data = await scoresData.data();
     scoresData.dispose();
+    if (!running) { busy = false; return; }   // נלחץ "עצור" בזמן החישוב
     for (let i = 0; i < data.length; i++) ema[i] = SMOOTH * ema[i] + (1 - SMOOTH) * data[i];
     render(rms);
   }catch(e){ console.error(e); }
   busy = false;
 }
 
+const GENERIC = new Set(['Music', 'Musical instrument']);
+
 function render(rms){
   const showAll = $('showAll').checked;
+  let musicScore = 0;
   const items = [];
   for (let i = 0; i < ema.length; i++){
     const name = classNames[i];
     if (!name) continue;
+    if (name === 'Music') musicScore = ema[i];
+    if (!showAll && GENERIC.has(name)) continue;     // "מוזיקה" כללי מוצג בנפרד
     if (!showAll && !INSTRUMENT_SET.has(name)) continue;
     if (ema[i] >= MIN_SHOW) items.push([name, ema[i]]);
   }
   items.sort((a,b) => b[1] - a[1]);
   const top = items.slice(0, 8);
+
+  let html = '';
+  if (!showAll) html += `<div class="tip" style="margin-bottom:4px">זיהוי מוזיקה כללי: ${Math.round(musicScore * 100)}%</div>`;
+
   if (!top.length){
-    listEl.innerHTML = '<div class="empty">' + (rms < 0.005 ? 'שקט מדי, קרב את המיקרופון או הגבר ווליום' : 'לא זוהו כלים בבירור') + '</div>';
+    let msg;
+    if (rms < 0.005) msg = 'שקט מדי, קרב את המיקרופון או הגבר ווליום';
+    else if (musicScore > 0.3) msg = 'זוהתה מוזיקה, אבל אף כלי לא בולט מספיק. נסה ווליום גבוה יותר, קרוב יותר, או קטע עם כלי אחד ברור';
+    else msg = 'לא זוהו כלים בבירור';
+    listEl.innerHTML = html + '<div class="empty">' + msg + '</div>';
     return;
   }
-  listEl.innerHTML = top.map(([n, p]) => {
-    const pct = Math.round(p * 100);
+  listEl.innerHTML = html + top.map(([n, p]) => {
+    const pct = Math.max(1, Math.round(p * 100));
     const label = HE[n] || n;
     return `<div class="row"><div class="top"><span>${label}</span><span class="pct">${pct}%</span></div>
             <div class="bar"><div style="width:${pct}%"></div></div></div>`;
@@ -290,17 +304,29 @@ async function start(){
 }
 
 function stop(){
+  // קודם כל מעדכנים את הממשק, כדי שהלחיצה תורגש מיד
   running = false;
-  clearInterval(timer);
-  try{ proc && proc.disconnect(); src && src.disconnect(); }catch(_){}
-  stream && stream.getTracks().forEach(t => t.stop());
-  ctx && ctx.close();
   btn.textContent = 'התחל להקשיב'; btn.classList.remove('stop');
   levelEl.style.width = '0';
+  listEl.innerHTML = '<div class="empty">עצרתי. לחץ "התחל להקשיב" כדי להמשיך</div>';
   setStatus('עצרתי. לחץ כדי להקשיב שוב.');
+  try{ clearInterval(timer); }catch(_){}
+  try{ proc && (proc.onaudioprocess = null); }catch(_){}
+  try{ proc && proc.disconnect(); }catch(_){}
+  try{ src && src.disconnect(); }catch(_){}
+  try{ stream && stream.getTracks().forEach(t => t.stop()); }catch(_){}
+  try{ ctx && ctx.close(); }catch(_){}
+  proc = src = stream = ctx = null;
 }
 
-btn.addEventListener('click', () => running ? stop() : start());
+let starting = false;
+btn.addEventListener('click', async () => {
+  if (running) { stop(); return; }
+  if (starting) return;
+  starting = true;
+  try{ await start(); }catch(e){ console.error(e); setStatus('שגיאה בהפעלה: ' + (e.message || e), true); }
+  starting = false;
+});
 $('showAll').addEventListener('change', () => ema && running && render(1));
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
