@@ -65,8 +65,8 @@
   <div class="tip" style="margin-bottom:-6px">מודלים לניתוח הקלטה או קובץ (אפשר לסמן כמה):</div>
   <div class="seg" id="modelSel">
     <label class="on"><input type="checkbox" value="yamnet" checked>YAMNet<small>מהיר · גם האזנה חיה</small></label>
-    <label class="on"><input type="checkbox" value="ast" checked>AST<small>מדויק יותר · איטי</small></label>
     <label class="on"><input type="checkbox" value="clap" checked>CLAP<small>לפי רשימת כלים</small></label>
+    <label class="on"><input type="checkbox" value="ast" checked>AST<small>איטי</small></label>
   </div>
 
   <div class="btnrow">
@@ -488,6 +488,10 @@ function captureViaPlayback(file, onProgress){
 }
 
 let lastName = '', lastTotalSec = 0;
+let pending = new Set(), curModel = null;
+function pendingHtml(k){
+  return `<div class="mh"><b>מודל: ${MODEL_NAMES[k]}</b><span>${curModel === k ? '⏳ מנתח עכשיו…' : '⏳ ממתין בתור…'}</span></div>`;
+}
 
 async function prepareWave(mono, sr, name, totalSec){
   setStatus('מכין את האודיו…');
@@ -535,7 +539,10 @@ async function runYamnetFile(){
 
 async function runSelected(){
   const errs = [], ok = [];
+  pending = new Set(selected());
   for (const k of selected()){
+    curModel = k;
+    renderFile();
     try{
       if (k === 'yamnet') await runYamnetFile();
       else if (k === 'ast') await runAst();
@@ -545,8 +552,10 @@ async function runSelected(){
       console.error(e);
       errs.push(MODEL_NAMES[k] + ': ' + errText(e));
     }
+    pending.delete(k);
     renderFile();                       // מציג תוצאות בהדרגה, מודל אחרי מודל
   }
+  curModel = null; pending = new Set();
   if (errs.length){
     statusEl.className = 'err';
     statusEl.innerHTML = '';
@@ -637,6 +646,7 @@ function rowsFor(items, labelOf, limit){
 
 function yamSection(showAll){
   if (!fileRes){
+    if (pending.has('yamnet')) return pendingHtml('yamnet');
     return `<div class="mh"><b>מודל: YAMNet</b><span>🎤 מיקרופון · 📁 קובץ</span></div>
             <button class="sec" data-act="yamnet">➕ נתח גם עם YAMNet</button>`;
   }
@@ -658,6 +668,7 @@ function yamSection(showAll){
 
 function astSection(showAll){
   if (!astRes){
+    if (pending.has('ast')) return pendingHtml('ast');
     return `<div class="mh"><b>מודל: AST</b><span>📁 קובץ בלבד, לא למיקרופון · הורדה ראשונה של עשרות מגה</span></div>
             <button class="sec" data-act="ast">➕ נתח גם עם AST</button>`;
   }
@@ -670,6 +681,7 @@ function astSection(showAll){
 
 function clapSection(){
   if (!clapRes){
+    if (pending.has('clap')) return pendingHtml('clap');
     return `<div class="mh"><b>מודל: CLAP</b><span>📁 קובץ בלבד, לא למיקרופון · הורדה ראשונה גדולה (מומלץ Wi-Fi)</span></div>
             <div class="tip">רשימת כלים לבחירה (באנגלית, מופרדים בפסיקים):</div>
             <input class="txt" id="clapLabels" value="${clapLabelsText.replace(/"/g, '&quot;')}">
@@ -685,7 +697,8 @@ function renderFile(){
   const showAll = $('showAll').checked;
   const secs = { yamnet: () => yamSection(showAll), ast: () => astSection(showAll), clap: () => clapSection() };
   const sel = selected();
-  const order = [...['yamnet', 'ast', 'clap'].filter(k => sel.includes(k)), ...['yamnet', 'ast', 'clap'].filter(k => !sel.includes(k))];
+  const ALL = ['yamnet', 'clap', 'ast'];
+  const order = [...ALL.filter(k => sel.includes(k)), ...ALL.filter(k => !sel.includes(k))];
   listEl.innerHTML = order.map(k => secs[k]()).join('');
 }
 
