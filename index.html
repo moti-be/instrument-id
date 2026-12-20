@@ -383,55 +383,167 @@ async function decodeFile(file){
   } finally { try{ ac.close(); }catch(_){} }
 }
 
+const CAPTURE_MAX_SEC = 120;      // בנגינה בזמן אמת מנתחים עד 2 דקות
+let pendingFile = null;
+
+function errText(e){
+  const n = e && e.name ? e.name : '';
+  const m = e && e.message ? e.message : String(e || '');
+  return (n && !m.includes(n) ? n + ': ' : '') + m;
+}
+
+// מקליט את האודיו תוך כדי ניגון הקובץ באלמנט video/audio (עובד גם כש-decodeAudioData נכשל)
+function captureViaPlayback(file, onProgress){
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const isAudio = (file.type || '').startsWith('audio');
+    const el = document.createElement(isAudio ? 'audio' : 'video');
+    el.setAttribute('playsinline', ''); el.playsInline = true;
+    el.preload = 'auto';
+    el.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none;bottom:0;left:0';
+    document.body.appendChild(el);
+    el.src = url;
+
+    const AC = window.AudioContext || window.webkitAudioContext;
+    const ac = new AC();
+    let src, proc, mute, done = false;
+    const chunks = []; let total = 0;
+    const maxSamples = Math.floor(CAPTURE_MAX_SEC * ac.sampleRate);
+
+    function cleanup(){
+      try{ el.pause(); }catch(_){}
+      try{ proc && (proc.onaudioprocess = null); proc && proc.disconnect(); src && src.disconnect(); }catch(_){}
+      try{ ac.close(); }catch(_){}
+      try{ el.removeAttribute('src'); el.load(); el.remove(); URL.revokeObjectURL(url); }catch(_){}
+    }
+    function finish(){
+      if (done) return; done = true;
+      const dur = el.duration;
+      cleanup();
+      if (total < ac.sampleRate) { reject(new Error('לא נקלט אודיו מהקובץ (ייתכן שאין בו קול)')); return; }
+      const mono = new Float32Array(total); let o = 0;
+      for (const c of chunks){ mono.set(c, o); o += c.length; }
+      resolve({ mono, sr: ac.sampleRate, totalSec: isFinite(dur) ? dur : total / ac.sampleRate });
+    }
+    function fail(e){ if (done) return; done = true; cleanup(); reject(e); }
+
+    el.onerror = () => fail(new Error('הדפדפן לא מצליח לנגן את הקובץ'));
+    el.onended = finish;
+    (async () => {
+      try{
+        await ac.resume();
+        src = ac.createMediaElementSource(el);
+        proc = ac.createScriptProcessor(4096, 1, 1);
+        mute = ac.createGain(); mute.gain.value = 0;
+        proc.onaudioprocess = e => {
+          if (done) return;
+          const d = e.inputBuffer.getChannelData(0);
+          chunks.push(new Float32Array(d)); total += d.length;
+          const cap = Math.min(isFinite(el.duration) ? el.duration : CAPTURE_MAX_SEC, CAPTURE_MAX_SEC);
+          onProgress(Math.min(1, el.currentTime / cap));
+          if (total >= maxSamples) finish();
+        };
+        src.connect(proc); proc.connect(mute); mute.connect(ac.destination);
+        await el.play();
+      }catch(e){ fail(e); }
+    })();
+  });
+}
+
+async function analyzeMono(mono, sr, name, totalSec){
+  setStatus('מכין את האודיו…');
+  await new Promise(r => setTimeout(r, 30));
+  const wave = resampleGeneric(mono, sr);
+  if (wave.length < WIN) throw new Error('הקובץ קצר מדי (פחות משנייה)');
+
+  const nc = classNames.length;
+  const sum = new Float64Array(nc), peak = new Float32Array(nc);
+  let frames = 0;
+  const chunkLen = WIN + FRAME_HOP * (CHUNK_FRAMES - 1);
+  const step = FRAME_HOP * CHUNK_FRAMES;
+  for (let s = 0; s + WIN <= wave.length; s += step){
+    const piece = wave.subarray(s, Math.min(wave.length, s + chunkLen));
+    const scoresT = tf.tidy(() => {
+      const out = model.predict(tf.tensor1d(piece));
+      return Array.isArray(out) ? out[0] : out;
+    });
+    const data = await scoresT.data();
+    scoresT.dispose();
+    const nf = data.length / nc;
+    for (let f = 0; f < nf; f++){
+      for (let c = 0; c < nc; c++){
+        const v = data[f * nc + c];
+        sum[c] += v; if (v > peak[c]) peak[c] = v;
+      }
+    }
+    frames += nf;
+    const done = Math.min(1, (s + chunkLen) / wave.length);
+    setStatus('מנתח… ' + Math.round(done * 100) + '%');
+    await tf.nextFrame();
+  }
+  const mean = new Float32Array(nc);
+  for (let c = 0; c < nc; c++) mean[c] = frames ? sum[c] / frames : 0;
+  const analyzedSec = Math.round(wave.length / TARGET_SR);
+  fileRes = { mean, peak, name, analyzedSec, totalSec: Math.round(totalSec) };
+  setStatus('סיימתי לנתח: ' + name);
+  renderFile();
+}
+
+function offerFallback(file, firstErr){
+  pendingFile = file;
+  statusEl.className = 'err';
+  statusEl.innerHTML = '';
+  const t = document.createElement('div');
+  t.textContent = 'הדפדפן לא הצליח לפענח את הקובץ ישירות.';
+  const d = document.createElement('div');
+  d.style.cssText = 'font-size:12px;margin-top:6px;direction:ltr;text-align:left;word-break:break-all';
+  d.textContent = errText(firstErr);
+  statusEl.append(t, d);
+  listEl.innerHTML = '';
+  const b = document.createElement('button');
+  b.textContent = '▶ נגן ונקליט בזמן אמת';
+  b.style.cssText = 'margin-top:4px';
+  b.onclick = () => runFallback(pendingFile);
+  const note = document.createElement('div');
+  note.className = 'tip';
+  note.style.marginTop = '8px';
+  note.textContent = 'הקובץ יתנגן בשקט ברקע והאפליקציה תקליט את הקול שלו. נותחות עד ' + (CAPTURE_MAX_SEC / 60) + ' דקות, בקצב ניגון רגיל. השאר את המסך דלוק.';
+  listEl.append(b, note);
+}
+
+async function runFallback(file){
+  $('pick').disabled = true; btn.disabled = true;
+  listEl.innerHTML = '';
+  statusEl.className = '';
+  try{
+    setStatus('מנגן ומקליט… 0%');
+    const { mono, sr, totalSec } = await captureViaPlayback(file, f => setStatus('מנגן ומקליט… ' + Math.round(f * 100) + '%'));
+    await analyzeMono(mono, sr, file.name, totalSec);
+  }catch(e){
+    console.error(e);
+    fileRes = null;
+    setStatus('לא הצלחתי לנתח את הקובץ: ' + errText(e), true);
+  }
+  $('pick').disabled = false; btn.disabled = false;
+}
+
 async function analyzeFile(file){
   if (running) stop();
   $('pick').disabled = true; btn.disabled = true;
   listEl.innerHTML = '';
+  statusEl.className = '';
+  let decoded = null, decodeErr = null;
   try{
     setStatus('מפענח את הקובץ… (קבצים גדולים עלולים לקחת זמן)');
     await new Promise(r => setTimeout(r, 30));
-    const { mono, sr, totalSec } = await decodeFile(file);
-    setStatus('מכין את האודיו…');
-    await new Promise(r => setTimeout(r, 30));
-    const wave = resampleGeneric(mono, sr);
-    if (wave.length < WIN) throw new Error('הקובץ קצר מדי (פחות משנייה)');
+    decoded = await decodeFile(file);
+  }catch(e){ decodeErr = e; console.error('decode failed', e); }
 
-    const nc = classNames.length;
-    const sum = new Float64Array(nc), peak = new Float32Array(nc);
-    let frames = 0;
-    const chunkLen = WIN + FRAME_HOP * (CHUNK_FRAMES - 1);
-    const step = FRAME_HOP * CHUNK_FRAMES;
-    for (let s = 0; s + WIN <= wave.length; s += step){
-      const piece = wave.subarray(s, Math.min(wave.length, s + chunkLen));
-      const scoresT = tf.tidy(() => {
-        const out = model.predict(tf.tensor1d(piece));
-        return Array.isArray(out) ? out[0] : out;
-      });
-      const data = await scoresT.data();
-      scoresT.dispose();
-      const nf = data.length / nc;
-      for (let f = 0; f < nf; f++){
-        for (let c = 0; c < nc; c++){
-          const v = data[f * nc + c];
-          sum[c] += v; if (v > peak[c]) peak[c] = v;
-        }
-      }
-      frames += nf;
-      const done = Math.min(1, (s + chunkLen) / wave.length);
-      setStatus('מנתח… ' + Math.round(done * 100) + '%');
-      await tf.nextFrame();
-    }
-    const mean = new Float32Array(nc);
-    for (let c = 0; c < nc; c++) mean[c] = frames ? sum[c] / frames : 0;
-    const analyzedSec = Math.round(wave.length / TARGET_SR);
-    fileRes = { mean, peak, name: file.name, analyzedSec, totalSec: Math.round(totalSec) };
-    setStatus('סיימתי לנתח: ' + file.name);
-    renderFile();
-  }catch(e){
-    console.error(e);
-    fileRes = null;
-    setStatus('לא הצלחתי לנתח את הקובץ: ' + (e && e.message ? e.message : 'פורמט לא נתמך') +
-              '. נסה קובץ אחר (mp3, m4a, wav, mp4, mov).', true);
+  if (decoded){
+    try{ await analyzeMono(decoded.mono, decoded.sr, file.name, decoded.totalSec); }
+    catch(e){ console.error(e); fileRes = null; setStatus('לא הצלחתי לנתח את הקובץ: ' + errText(e), true); }
+  } else {
+    offerFallback(file, decodeErr);
   }
   $('pick').disabled = false; btn.disabled = false;
 }
