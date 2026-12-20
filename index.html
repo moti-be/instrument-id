@@ -54,7 +54,13 @@
 
   <div class="btnrow">
     <button id="toggle" disabled>התחל להקשיב</button>
+    <button id="reset" style="flex:0 0 auto;padding:16px 18px;font-size:16px;background:var(--card);color:var(--text)">אפס</button>
   </div>
+
+  <div class="btnrow">
+    <button id="pick" disabled style="background:var(--card);color:var(--text);font-size:16px">📁 ניתוח קובץ אודיו או וידאו</button>
+  </div>
+  <input type="file" id="file" accept="audio/*,video/*" hidden>
 
   <div class="meter"><div id="level"></div></div>
 
@@ -84,6 +90,7 @@ const TARGET_SR = 16000;
 const WIN = 15600;          // 0.975 שניות ב-16kHz, חלון הקלט של YAMNet
 const HOP_MS = 500;
 const SMOOTH = 0.55;        // כמה משקל להיסטוריה
+const DECAY = 0.93;         // דעיכה איטית של "שיא אחרון" (כ-5 שניות לחצי)
 const MIN_SHOW = 0.02;      // סף הצגה (נמוך, כי YAMNet נותן לכלים ספציפיים ציונים נמוכים יחסית)
 
 // תרגום שמות AudioSet לעברית, וגם הרשימה של כלי הנגינה והקול שמוצגים כברירת מחדל
@@ -119,7 +126,7 @@ const statusEl = $('status'), btn = $('toggle'), listEl = $('list'), levelEl = $
 let model = null, classNames = [];
 let ctx = null, stream = null, proc = null, src = null, timer = null;
 let ring = null, ringPos = 0, ringFilled = 0;
-let ema = null, busy = false, running = false;
+let ema = null, hold = null, busy = false, running = false;
 
 function setStatus(t, err){ statusEl.textContent = t; statusEl.className = err ? 'err' : ''; }
 
@@ -172,8 +179,10 @@ async function loadModel(){
     // חימום
     tf.tidy(() => model.predict(tf.zeros([WIN])));
     ema = new Float32Array(classNames.length);
-    setStatus('מוכן. לחץ על "התחל להקשיב".');
+    hold = new Float32Array(classNames.length);
+    setStatus('מוכן. לחץ על "התחל להקשיב" או בחר קובץ לניתוח.');
     btn.disabled = false;
+    $('pick').disabled = false;
   }catch(e){
     console.error(e, fails);
     statusEl.className = 'err';
@@ -232,7 +241,10 @@ async function classify(){
     const data = await scoresData.data();
     scoresData.dispose();
     if (!running) { busy = false; return; }   // נלחץ "עצור" בזמן החישוב
-    for (let i = 0; i < data.length; i++) ema[i] = SMOOTH * ema[i] + (1 - SMOOTH) * data[i];
+    for (let i = 0; i < data.length; i++){
+      ema[i] = SMOOTH * ema[i] + (1 - SMOOTH) * data[i];
+      hold[i] = Math.max(hold[i] * DECAY, ema[i]);   // שומר שיאים ודועך לאט
+    }
     render(rms);
   }catch(e){ console.error(e); }
   busy = false;
@@ -244,13 +256,13 @@ function render(rms){
   const showAll = $('showAll').checked;
   let musicScore = 0;
   const items = [];
-  for (let i = 0; i < ema.length; i++){
+  for (let i = 0; i < hold.length; i++){
     const name = classNames[i];
     if (!name) continue;
     if (name === 'Music') musicScore = ema[i];
     if (!showAll && GENERIC.has(name)) continue;     // "מוזיקה" כללי מוצג בנפרד
     if (!showAll && !INSTRUMENT_SET.has(name)) continue;
-    if (ema[i] >= MIN_SHOW) items.push([name, ema[i]]);
+    if (hold[i] >= MIN_SHOW) items.push([name, hold[i]]);
   }
   items.sort((a,b) => b[1] - a[1]);
   const top = items.slice(0, 8);
@@ -284,7 +296,7 @@ async function start(){
   ctx = new (window.AudioContext || window.webkitAudioContext)();
   await ctx.resume();
   ring = new Float32Array(ctx.sampleRate * 2);
-  ringPos = 0; ringFilled = 0; ema.fill(0);
+  ringPos = 0; ringFilled = 0; ema.fill(0); hold.fill(0);
 
   src = ctx.createMediaStreamSource(stream);
   proc = ctx.createScriptProcessor(4096, 1, 1);
@@ -327,7 +339,139 @@ btn.addEventListener('click', async () => {
   try{ await start(); }catch(e){ console.error(e); setStatus('שגיאה בהפעלה: ' + (e.message || e), true); }
   starting = false;
 });
-$('showAll').addEventListener('change', () => ema && running && render(1));
+$('reset').addEventListener('click', () => { if (hold){ hold.fill(0); ema.fill(0); if (running) render(1); else listEl.innerHTML = '<div class="empty">אופס</div>'; } });
+$('showAll').addEventListener('change', () => { if (ema && running) render(1); else if (fileRes) renderFile(); });
+
+
+// ---------- ניתוח קובץ ----------
+const MAX_SEC = 300;              // מנתחים עד 5 דקות מתחילת הקובץ
+const CHUNK_FRAMES = 60;          // כמה פריימים של YAMNet בכל חתיכה (~30 שניות)
+const FRAME_HOP = 7680;           // 0.48 שניות ב-16kHz
+let fileRes = null;
+
+function resampleGeneric(mono, srcSr){
+  const ratio = srcSr / TARGET_SR;
+  const n = Math.floor(mono.length / ratio);
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i++){
+    const a = Math.floor(i * ratio);
+    const b = Math.max(a + 1, Math.floor((i + 1) * ratio));
+    let sum = 0, c = 0;
+    for (let j = a; j < b && j < mono.length; j++){ sum += mono[j]; c++; }
+    out[i] = c ? sum / c : 0;
+  }
+  return out;
+}
+
+async function decodeFile(file){
+  const buf = await file.arrayBuffer();
+  const AC = window.AudioContext || window.webkitAudioContext;
+  const ac = new AC();
+  try{
+    const audio = await new Promise((res, rej) => {
+      const p = ac.decodeAudioData(buf, res, rej);   // תאימות לגרסאות ישנות של Safari
+      if (p && p.catch) p.catch(rej);
+    });
+    const maxLen = Math.min(audio.length, Math.floor(MAX_SEC * audio.sampleRate));
+    const ch = audio.numberOfChannels;
+    const mono = new Float32Array(maxLen);
+    for (let c = 0; c < ch; c++){
+      const d = audio.getChannelData(c);
+      for (let i = 0; i < maxLen; i++) mono[i] += d[i] / ch;
+    }
+    return { mono, sr: audio.sampleRate, totalSec: audio.duration };
+  } finally { try{ ac.close(); }catch(_){} }
+}
+
+async function analyzeFile(file){
+  if (running) stop();
+  $('pick').disabled = true; btn.disabled = true;
+  listEl.innerHTML = '';
+  try{
+    setStatus('מפענח את הקובץ… (קבצים גדולים עלולים לקחת זמן)');
+    await new Promise(r => setTimeout(r, 30));
+    const { mono, sr, totalSec } = await decodeFile(file);
+    setStatus('מכין את האודיו…');
+    await new Promise(r => setTimeout(r, 30));
+    const wave = resampleGeneric(mono, sr);
+    if (wave.length < WIN) throw new Error('הקובץ קצר מדי (פחות משנייה)');
+
+    const nc = classNames.length;
+    const sum = new Float64Array(nc), peak = new Float32Array(nc);
+    let frames = 0;
+    const chunkLen = WIN + FRAME_HOP * (CHUNK_FRAMES - 1);
+    const step = FRAME_HOP * CHUNK_FRAMES;
+    for (let s = 0; s + WIN <= wave.length; s += step){
+      const piece = wave.subarray(s, Math.min(wave.length, s + chunkLen));
+      const scoresT = tf.tidy(() => {
+        const out = model.predict(tf.tensor1d(piece));
+        return Array.isArray(out) ? out[0] : out;
+      });
+      const data = await scoresT.data();
+      scoresT.dispose();
+      const nf = data.length / nc;
+      for (let f = 0; f < nf; f++){
+        for (let c = 0; c < nc; c++){
+          const v = data[f * nc + c];
+          sum[c] += v; if (v > peak[c]) peak[c] = v;
+        }
+      }
+      frames += nf;
+      const done = Math.min(1, (s + chunkLen) / wave.length);
+      setStatus('מנתח… ' + Math.round(done * 100) + '%');
+      await tf.nextFrame();
+    }
+    const mean = new Float32Array(nc);
+    for (let c = 0; c < nc; c++) mean[c] = frames ? sum[c] / frames : 0;
+    const analyzedSec = Math.round(wave.length / TARGET_SR);
+    fileRes = { mean, peak, name: file.name, analyzedSec, totalSec: Math.round(totalSec) };
+    setStatus('סיימתי לנתח: ' + file.name);
+    renderFile();
+  }catch(e){
+    console.error(e);
+    fileRes = null;
+    setStatus('לא הצלחתי לנתח את הקובץ: ' + (e && e.message ? e.message : 'פורמט לא נתמך') +
+              '. נסה קובץ אחר (mp3, m4a, wav, mp4, mov).', true);
+  }
+  $('pick').disabled = false; btn.disabled = false;
+}
+
+function renderFile(){
+  const showAll = $('showAll').checked;
+  const { mean, peak, analyzedSec, totalSec } = fileRes;
+  let musicMean = 0;
+  const items = [];
+  for (let i = 0; i < mean.length; i++){
+    const name = classNames[i];
+    if (!name) continue;
+    if (name === 'Music') musicMean = mean[i];
+    if (!showAll && (GENERIC.has(name) || !INSTRUMENT_SET.has(name))) continue;
+    if (mean[i] >= 0.005 || peak[i] >= 0.1) items.push([name, mean[i], peak[i]]);
+  }
+  items.sort((a, b) => b[1] - a[1]);
+  const top = items.slice(0, 10);
+  const mm = Math.floor(analyzedSec / 60), ss = analyzedSec % 60;
+  let html = `<div class="tip" style="margin-bottom:4px">נותחו ${mm}:${String(ss).padStart(2,'0')} דקות` +
+             (totalSec > analyzedSec ? ' מתחילת הקובץ' : '') + ` · זיהוי מוזיקה כללי (ממוצע): ${Math.round(musicMean * 100)}%</div>`;
+  if (!top.length){
+    listEl.innerHTML = html + '<div class="empty">לא זוהו כלים בבירור בקובץ</div>';
+    return;
+  }
+  html += top.map(([n, m, pk]) => {
+    const label = HE[n] || n;
+    const mp = Math.max(1, Math.round(m * 100)), pp = Math.round(pk * 100);
+    return `<div class="row"><div class="top"><span>${label}</span><span class="pct">ממוצע ${mp}% · שיא ${pp}%</span></div>
+            <div class="bar"><div style="width:${mp}%"></div></div></div>`;
+  }).join('');
+  listEl.innerHTML = html;
+}
+
+$('pick').addEventListener('click', () => $('file').click());
+$('file').addEventListener('change', e => {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (f && model) analyzeFile(f);
+});
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
 loadModel();
