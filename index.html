@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>מזהה כלים</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="מזהה כלים">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#0f1420">
+<style>
+  :root{
+    --bg:#0f1420; --card:#182033; --text:#eef2fb; --muted:#8e9ab5;
+    --accent:#5eead4; --accent2:#818cf8; --danger:#fb7185;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;background:var(--bg);color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif}
+  body{min-height:100vh;min-height:100dvh;
+    padding:calc(env(safe-area-inset-top) + 20px) 16px calc(env(safe-area-inset-bottom) + 24px);
+    display:flex;flex-direction:column;gap:16px;max-width:560px;margin:0 auto}
+  h1{font-size:22px;margin:0}
+  .sub{color:var(--muted);font-size:14px;margin-top:4px}
+  #status{background:var(--card);border-radius:14px;padding:12px 14px;font-size:14px;color:var(--muted);min-height:44px}
+  #status.err{color:var(--danger)}
+  .btnrow{display:flex;gap:10px}
+  button{flex:1;border:0;border-radius:14px;padding:16px;font-size:18px;font-weight:600;
+    background:linear-gradient(135deg,var(--accent),var(--accent2));color:#07111f;cursor:pointer}
+  button:disabled{opacity:.45}
+  button.stop{background:var(--danger);color:#fff}
+  .meter{height:8px;background:var(--card);border-radius:99px;overflow:hidden}
+  .meter>div{height:100%;width:0;background:var(--accent);transition:width .1s}
+  #list{display:flex;flex-direction:column;gap:10px}
+  .row{background:var(--card);border-radius:12px;padding:10px 12px}
+  .row .top{display:flex;justify-content:space-between;font-size:16px;margin-bottom:6px}
+  .row .pct{color:var(--muted);font-variant-numeric:tabular-nums}
+  .bar{height:6px;background:#0f1420;border-radius:99px;overflow:hidden}
+  .bar>div{height:100%;background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .25s}
+  .empty{color:var(--muted);text-align:center;padding:24px 0;font-size:15px}
+  label.opt{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:14px}
+  .tip{color:var(--muted);font-size:12.5px;line-height:1.6}
+</style>
+</head>
+<body>
+  <header>
+    <h1>🎻 מזהה כלי נגינה</h1>
+    <div class="sub">השמע מוזיקה ליד המיקרופון והאפליקציה תנסה לזהות את הכלים.</div>
+  </header>
+
+  <div id="status">טוען מודל…</div>
+
+  <div class="btnrow">
+    <button id="toggle" disabled>התחל להקשיב</button>
+  </div>
+
+  <div class="meter"><div id="level"></div></div>
+
+  <div id="list"><div class="empty">עדיין לא מקשיב</div></div>
+
+  <label class="opt"><input type="checkbox" id="showAll"> הצג את כל הצלילים (לא רק כלי נגינה וקול)</label>
+
+  <div class="tip">
+    טיפים: השמע את המוזיקה ממכשיר אחר, לא מאותו אייפון. עדיף ווליום בינוני ובלי רעש רקע.
+    הזיהוי מתעדכן בערך פעמיים בשנייה. ההסתברויות הן הערכה ולא וודאות.
+  </div>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script>
+const MODEL_URL = 'https://tfhub.dev/google/tfjs-model/yamnet/tfjs/1';
+const CLASS_MAP_URL = 'https://storage.googleapis.com/audioset/yamnet/yamnet_class_map.csv';
+const IDB_KEY = 'indexeddb://yamnet-v1';
+const TARGET_SR = 16000;
+const WIN = 15600;          // 0.975 שניות ב-16kHz, חלון הקלט של YAMNet
+const HOP_MS = 500;
+const SMOOTH = 0.55;        // כמה משקל להיסטוריה
+const MIN_SHOW = 0.06;      // סף הצגה
+
+// תרגום שמות AudioSet לעברית, וגם הרשימה של כלי הנגינה והקול שמוצגים כברירת מחדל
+const HE = {
+  "Singing":"שירה","Choir":"מקהלה","Male singing":"שירת גבר","Female singing":"שירת אישה",
+  "Child singing":"שירת ילד","Humming":"המהום","Yodeling":"יודל","Chant":"פזמון",
+  "Music":"מוזיקה","Musical instrument":"כלי נגינה","Plucked string instrument":"כלי פריטה",
+  "Guitar":"גיטרה","Electric guitar":"גיטרה חשמלית","Bass guitar":"גיטרת בס","Acoustic guitar":"גיטרה אקוסטית",
+  "Steel guitar, slide guitar":"גיטרת סלייד","Banjo":"בנג'ו","Sitar":"סיטאר","Mandolin":"מנדולינה",
+  "Zither":"ציתר","Ukulele":"אוקולילי","Strum":"פריטה",
+  "Piano":"פסנתר","Electric piano":"פסנתר חשמלי","Keyboard (musical)":"קלידים","Synthesizer":"סינתיסייזר",
+  "Sampler":"סמפלר","Harpsichord":"צ'מבלו","Organ":"עוגב","Electronic organ":"עוגב אלקטרוני","Hammond organ":"עוגב המונד",
+  "Percussion":"כלי הקשה","Drum kit":"סט תופים","Drum machine":"מכונת תופים","Drum":"תוף","Snare drum":"סנר",
+  "Bass drum":"תוף בס","Timpani":"טימפני","Tabla":"טבלה","Cymbal":"מצלתיים","Hi-hat":"היי-האט",
+  "Wood block":"בלוק עץ","Tambourine":"תוף מרים","Rattle (instrument)":"רעשן","Maraca":"מרקסה",
+  "Gong":"גונג","Tubular bells":"פעמוני צינור","Mallet percussion":"כלי הקשה עם מקלות",
+  "Marimba, xylophone":"מרימבה / קסילופון","Glockenspiel":"גלוקנשפיל","Vibraphone":"ויברפון","Steelpan":"סטילפן",
+  "Orchestra":"תזמורת","Brass instrument":"כלי נחושת","French horn":"קרן יער","Trumpet":"חצוצרה","Trombone":"טרומבון",
+  "Bowed string instrument":"כלי קשת","String section":"קבוצת מיתרים","Violin, fiddle":"כינור","Pizzicato":"פיציקטו",
+  "Cello":"צ'לו","Double bass":"קונטרבס",
+  "Wind instrument, woodwind instrument":"כלי נשיפה","Flute":"חליל","Saxophone":"סקסופון","Clarinet":"קלרינט",
+  "Harp":"נבל","Harmonica":"הרמוניקה","Accordion":"אקורדיון","Bagpipes":"חלילית סקוטית","Didgeridoo":"דג'רידו",
+  "Shofar":"שופר","Theremin":"תרמין","Singing bowl":"קערת שירה","Scratching (performance technique)":"סקרצ'ינג",
+  "Pop music":"פופ","Rock music":"רוק","Hip hop music":"היפ הופ","Jazz":"ג'אז","Classical music":"מוזיקה קלאסית",
+  "Electronic music":"מוזיקה אלקטרונית","Techno":"טכנו","Blues":"בלוז","Folk music":"פולק","Music of Bollywood":"בוליווד",
+  "Speech":"דיבור","Whistling":"שריקה","Clapping":"מחיאות כפיים"
+};
+const INSTRUMENT_SET = new Set(Object.keys(HE).filter(k => !["Pop music","Rock music","Hip hop music","Jazz","Classical music","Electronic music","Techno","Blues","Folk music","Music of Bollywood","Speech"].includes(k)));
+
+const $ = id => document.getElementById(id);
+const statusEl = $('status'), btn = $('toggle'), listEl = $('list'), levelEl = $('level');
+
+let model = null, classNames = [];
+let ctx = null, stream = null, proc = null, src = null, timer = null;
+let ring = null, ringPos = 0, ringFilled = 0;
+let ema = null, busy = false, running = false;
+
+function setStatus(t, err){ statusEl.textContent = t; statusEl.className = err ? 'err' : ''; }
+
+function parseClassMap(text){
+  const names = [];
+  const lines = text.trim().split(/\r?\n/).slice(1);
+  for (const line of lines){
+    const m = line.match(/^(\d+),([^,]+),(?:"([^"]*)"|(.*))$/);
+    if (m) names[+m[1]] = (m[3] !== undefined ? m[3] : m[4]).trim();
+  }
+  return names;
+}
+
+async function loadModel(){
+  try{
+    setStatus('טוען מודל YAMNet… (בפעם הראשונה כמה שניות)');
+    await tf.ready();
+    const csv = await (await fetch(CLASS_MAP_URL)).text();
+    classNames = parseClassMap(csv);
+    try{
+      model = await tf.loadGraphModel(IDB_KEY);          // מהמטמון המקומי, עובד גם בלי אינטרנט
+    }catch(_){
+      model = await tf.loadGraphModel(MODEL_URL, {fromTFHub:true});
+      try{ await model.save(IDB_KEY); }catch(_){}
+    }
+    // חימום
+    tf.tidy(() => model.predict(tf.zeros([WIN])));
+    ema = new Float32Array(classNames.length);
+    setStatus('מוכן. לחץ על "התחל להקשיב".');
+    btn.disabled = false;
+  }catch(e){
+    console.error(e);
+    setStatus('טעינת המודל נכשלה: ' + (e.message || e) + ' · בדוק חיבור לאינטרנט ורענן.', true);
+  }
+}
+
+function resampleTo16k(buf, srcSr){
+  const out = new Float32Array(WIN);
+  const ratio = srcSr / TARGET_SR;
+  for (let i = 0; i < WIN; i++){
+    const a = Math.floor(i * ratio);
+    const b = Math.max(a + 1, Math.floor((i + 1) * ratio));
+    let s = 0, n = 0;
+    for (let j = a; j < b && j < buf.length; j++){ s += buf[j]; n++; }
+    out[i] = n ? s / n : 0;
+  }
+  return out;
+}
+
+function latestSamples(count){
+  const out = new Float32Array(count);
+  let idx = (ringPos - count + ring.length) % ring.length;
+  for (let i = 0; i < count; i++){ out[i] = ring[idx]; idx = (idx + 1) % ring.length; }
+  return out;
+}
+
+async function classify(){
+  if (busy || !running) return;
+  const need = Math.round(ctx.sampleRate * WIN / TARGET_SR);
+  if (ringFilled < need) return;
+  busy = true;
+  try{
+    const wave = resampleTo16k(latestSamples(need), ctx.sampleRate);
+    let rms = 0; for (const v of wave) rms += v*v; rms = Math.sqrt(rms / wave.length);
+    levelEl.style.width = Math.min(100, rms * 400) + '%';
+
+    const scoresData = tf.tidy(() => {
+      let out = model.predict(tf.tensor1d(wave));
+      const scores = Array.isArray(out) ? out[0] : out;
+      return scores.mean(0);          // ממוצע על פני הפריימים
+    });
+    const data = await scoresData.data();
+    scoresData.dispose();
+    for (let i = 0; i < data.length; i++) ema[i] = SMOOTH * ema[i] + (1 - SMOOTH) * data[i];
+    render(rms);
+  }catch(e){ console.error(e); }
+  busy = false;
+}
+
+function render(rms){
+  const showAll = $('showAll').checked;
+  const items = [];
+  for (let i = 0; i < ema.length; i++){
+    const name = classNames[i];
+    if (!name) continue;
+    if (!showAll && !INSTRUMENT_SET.has(name)) continue;
+    if (ema[i] >= MIN_SHOW) items.push([name, ema[i]]);
+  }
+  items.sort((a,b) => b[1] - a[1]);
+  const top = items.slice(0, 8);
+  if (!top.length){
+    listEl.innerHTML = '<div class="empty">' + (rms < 0.005 ? 'שקט מדי, קרב את המיקרופון או הגבר ווליום' : 'לא זוהו כלים בבירור') + '</div>';
+    return;
+  }
+  listEl.innerHTML = top.map(([n, p]) => {
+    const pct = Math.round(p * 100);
+    const label = HE[n] || n;
+    return `<div class="row"><div class="top"><span>${label}</span><span class="pct">${pct}%</span></div>
+            <div class="bar"><div style="width:${pct}%"></div></div></div>`;
+  }).join('');
+}
+
+async function start(){
+  try{
+    stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false, noiseSuppression:false, autoGainControl:false}});
+  }catch(e){
+    setStatus('אין גישה למיקרופון. אשר הרשאה בהגדרות הדפדפן ונסה שוב.', true);
+    return;
+  }
+  ctx = new (window.AudioContext || window.webkitAudioContext)();
+  await ctx.resume();
+  ring = new Float32Array(ctx.sampleRate * 2);
+  ringPos = 0; ringFilled = 0; ema.fill(0);
+
+  src = ctx.createMediaStreamSource(stream);
+  proc = ctx.createScriptProcessor(4096, 1, 1);
+  const mute = ctx.createGain(); mute.gain.value = 0;
+  proc.onaudioprocess = e => {
+    const d = e.inputBuffer.getChannelData(0);
+    for (let i = 0; i < d.length; i++){ ring[ringPos] = d[i]; ringPos = (ringPos + 1) % ring.length; }
+    ringFilled = Math.min(ring.length, ringFilled + d.length);
+  };
+  src.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
+
+  running = true;
+  timer = setInterval(classify, HOP_MS);
+  btn.textContent = 'עצור'; btn.classList.add('stop');
+  setStatus('מקשיב…');
+  try{ if ('wakeLock' in navigator) navigator.wakeLock.request('screen'); }catch(_){}
+}
+
+function stop(){
+  running = false;
+  clearInterval(timer);
+  try{ proc && proc.disconnect(); src && src.disconnect(); }catch(_){}
+  stream && stream.getTracks().forEach(t => t.stop());
+  ctx && ctx.close();
+  btn.textContent = 'התחל להקשיב'; btn.classList.remove('stop');
+  levelEl.style.width = '0';
+  setStatus('עצרתי. לחץ כדי להקשיב שוב.');
+}
+
+btn.addEventListener('click', () => running ? stop() : start());
+$('showAll').addEventListener('change', () => ema && running && render(1));
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
+loadModel();
+</script>
+</body>
+</html>
