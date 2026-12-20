@@ -42,6 +42,16 @@
   .empty{color:var(--muted);text-align:center;padding:24px 0;font-size:15px}
   label.opt{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:14px}
   .tip{color:var(--muted);font-size:12.5px;line-height:1.6}
+  .seg{display:flex;gap:8px}
+  .seg label{flex:1;background:var(--card);border:1px solid #2a3652;border-radius:12px;padding:10px 4px;text-align:center;font-size:16px;font-weight:600;cursor:pointer;display:flex;flex-direction:column;gap:2px}
+  .seg label small{color:var(--muted);font-size:11.5px;font-weight:400}
+  .seg label.on{border-color:var(--accent);background:#1d2a45}
+  .seg input{display:none}
+  .mh{display:flex;flex-direction:column;gap:2px;margin:14px 0 6px;padding-top:10px;border-top:1px solid #2a3652}
+  .mh b{color:var(--accent);font-size:15px}
+  .mh span{color:var(--muted);font-size:12.5px}
+  button.sec{width:100%;flex:none;margin:6px 0;padding:12px;font-size:15px;background:var(--card);color:var(--text);border:1px solid #2a3652}
+  input.txt{width:100%;background:var(--card);color:var(--text);border:1px solid #2a3652;border-radius:10px;padding:10px;font-size:14px;direction:ltr;margin:4px 0}
 </style>
 </head>
 <body>
@@ -52,6 +62,14 @@
 
   <div id="status">טוען מודל…</div>
 
+  <div class="tip" style="margin-bottom:-6px">בחר מודל לניתוח:</div>
+  <div class="seg" id="modelSel">
+    <label class="on"><input type="radio" name="model" value="yamnet" checked>YAMNet<small>🎤 מיקרופון · 📁 קובץ</small></label>
+    <label><input type="radio" name="model" value="ast">AST<small>📁 קובץ בלבד</small></label>
+    <label><input type="radio" name="model" value="clap">CLAP<small>📁 קובץ בלבד</small></label>
+  </div>
+  <div class="tip" id="micNote" style="display:none">🎤 המיקרופון החי זמין רק עם YAMNet. כדי להאזין חי, בחר YAMNet.</div>
+
   <div class="btnrow">
     <button id="toggle" disabled>התחל להקשיב</button>
     <button id="reset" style="flex:0 0 auto;padding:16px 18px;font-size:16px;background:var(--card);color:var(--text)">אפס</button>
@@ -61,6 +79,10 @@
     <button id="pick" disabled style="background:var(--card);color:var(--text);font-size:16px">📁 ניתוח קובץ אודיו או וידאו</button>
   </div>
   <input type="file" id="file" accept="audio/*,video/*" hidden>
+  <div class="tip">
+    🎤 <b>מיקרופון (חי):</b> YAMNet בלבד<br>
+    📁 <b>קובץ אודיו או וידאו:</b> המודל שבחרת, ואפשר להוסיף אחריו גם את האחרים
+  </div>
 
   <div class="meter"><div id="level"></div></div>
 
@@ -124,6 +146,12 @@ const $ = id => document.getElementById(id);
 const statusEl = $('status'), btn = $('toggle'), listEl = $('list'), levelEl = $('level');
 
 let model = null, classNames = [];
+let selModel = 'yamnet';
+const MODEL_NAMES = { yamnet: 'YAMNet', ast: 'AST', clap: 'CLAP' };
+function syncMic(){
+  btn.disabled = !model || selModel !== 'yamnet';
+  $('micNote').style.display = selModel === 'yamnet' ? 'none' : 'block';
+}
 let ctx = null, stream = null, proc = null, src = null, timer = null;
 let ring = null, ringPos = 0, ringFilled = 0;
 let ema = null, hold = null, busy = false, running = false;
@@ -181,8 +209,7 @@ async function loadModel(){
     ema = new Float32Array(classNames.length);
     hold = new Float32Array(classNames.length);
     setStatus('מוכן. לחץ על "התחל להקשיב" או בחר קובץ לניתוח.');
-    btn.disabled = false;
-    $('pick').disabled = false;
+    syncMic();
   }catch(e){
     console.error(e, fails);
     statusEl.className = 'err';
@@ -267,7 +294,7 @@ function render(rms){
   items.sort((a,b) => b[1] - a[1]);
   const top = items.slice(0, 8);
 
-  let html = '';
+  let html = '<div class="mh" style="margin-top:0;border-top:0;padding-top:0"><b>מודל: YAMNet</b><span>🎤 מיקרופון חי</span></div>';
   if (!showAll) html += `<div class="tip" style="margin-bottom:4px">זיהוי מוזיקה כללי: ${Math.round(musicScore * 100)}%</div>`;
 
   if (!top.length){
@@ -340,14 +367,18 @@ btn.addEventListener('click', async () => {
   starting = false;
 });
 $('reset').addEventListener('click', () => { if (hold){ hold.fill(0); ema.fill(0); if (running) render(1); else listEl.innerHTML = '<div class="empty">אופס</div>'; } });
-$('showAll').addEventListener('change', () => { if (ema && running) render(1); else if (fileRes) renderFile(); });
+$('showAll').addEventListener('change', () => { if (ema && running) render(1); else if (lastWave) renderFile(); });
 
 
 // ---------- ניתוח קובץ ----------
 const MAX_SEC = 300;              // מנתחים עד 5 דקות מתחילת הקובץ
 const CHUNK_FRAMES = 60;          // כמה פריימים של YAMNet בכל חתיכה (~30 שניות)
 const FRAME_HOP = 7680;           // 0.48 שניות ב-16kHz
-let fileRes = null;
+let fileRes = null, astRes = null, clapRes = null, lastWave = null, lastMono = null, lastSr = 16000, extraBusy = false;
+let astPipe = null, clapPipe = null, tfmPromise = null;
+const EXTRA_MAX_SEC = 60;      // AST ו-CLAP מנתחים עד דקה מתחילת הקובץ
+let clapLabelsText = 'acoustic guitar, electric guitar, bass guitar, piano, harp, violin, cello, flute, saxophone, trumpet, drums, synthesizer, accordion, banjo, ukulele, harmonica, clarinet, organ, xylophone, singing';
+const CLAP_HE = {'acoustic guitar':'גיטרה אקוסטית','electric guitar':'גיטרה חשמלית','bass guitar':'גיטרת בס','piano':'פסנתר','harp':'נבל','violin':'כינור','cello':"צ'לו",'flute':'חליל','saxophone':'סקסופון','trumpet':'חצוצרה','drums':'תופים','synthesizer':'סינתיסייזר','accordion':'אקורדיון','banjo':"בנג'ו",'ukulele':'אוקולילי','harmonica':'הרמוניקה','clarinet':'קלרינט','organ':'עוגב','xylophone':'קסילופון','singing':'שירה'};
 
 function resampleGeneric(mono, srcSr){
   const ratio = srcSr / TARGET_SR;
@@ -450,12 +481,21 @@ function captureViaPlayback(file, onProgress){
   });
 }
 
-async function analyzeMono(mono, sr, name, totalSec){
+let lastName = '', lastTotalSec = 0;
+
+async function prepareWave(mono, sr, name, totalSec){
   setStatus('מכין את האודיו…');
   await new Promise(r => setTimeout(r, 30));
   const wave = resampleGeneric(mono, sr);
   if (wave.length < WIN) throw new Error('הקובץ קצר מדי (פחות משנייה)');
+  lastWave = wave; lastSr = sr; lastName = name; lastTotalSec = totalSec;
+  lastMono = mono.slice(0, Math.min(mono.length, Math.floor(EXTRA_MAX_SEC * sr)));
+  fileRes = null; astRes = null; clapRes = null;
+}
 
+async function runYamnetFile(){
+  if (!model) throw new Error('מודל YAMNet עדיין לא נטען');
+  const wave = lastWave;
   const nc = classNames.length;
   const sum = new Float64Array(nc), peak = new Float32Array(nc);
   let frames = 0;
@@ -478,14 +518,20 @@ async function analyzeMono(mono, sr, name, totalSec){
     }
     frames += nf;
     const done = Math.min(1, (s + chunkLen) / wave.length);
-    setStatus('מנתח… ' + Math.round(done * 100) + '%');
+    setStatus('YAMNet מנתח… ' + Math.round(done * 100) + '%');
     await tf.nextFrame();
   }
   const mean = new Float32Array(nc);
   for (let c = 0; c < nc; c++) mean[c] = frames ? sum[c] / frames : 0;
-  const analyzedSec = Math.round(wave.length / TARGET_SR);
-  fileRes = { mean, peak, name, analyzedSec, totalSec: Math.round(totalSec) };
-  setStatus('סיימתי לנתח: ' + name);
+  fileRes = { mean, peak, analyzedSec: Math.round(wave.length / TARGET_SR), totalSec: Math.round(lastTotalSec) };
+  setStatus('סיימתי לנתח עם YAMNet');
+}
+
+async function runSelected(){
+  if (selModel === 'yamnet') await runYamnetFile();
+  else if (selModel === 'ast') await runAst();
+  else await runClap();
+  setStatus('סיימתי לנתח: ' + lastName + ' · מודל: ' + MODEL_NAMES[selModel]);
   renderFile();
 }
 
@@ -518,13 +564,14 @@ async function runFallback(file){
   try{
     setStatus('מנגן ומקליט… 0%');
     const { mono, sr, totalSec } = await captureViaPlayback(file, f => setStatus('מנגן ומקליט… ' + Math.round(f * 100) + '%'));
-    await analyzeMono(mono, sr, file.name, totalSec);
+    await prepareWave(mono, sr, file.name, totalSec);
+    await runSelected();
   }catch(e){
     console.error(e);
     fileRes = null;
     setStatus('לא הצלחתי לנתח את הקובץ: ' + errText(e), true);
   }
-  $('pick').disabled = false; btn.disabled = false;
+  $('pick').disabled = false; syncMic();
 }
 
 async function analyzeFile(file){
@@ -540,16 +587,29 @@ async function analyzeFile(file){
   }catch(e){ decodeErr = e; console.error('decode failed', e); }
 
   if (decoded){
-    try{ await analyzeMono(decoded.mono, decoded.sr, file.name, decoded.totalSec); }
+    try{ await prepareWave(decoded.mono, decoded.sr, file.name, decoded.totalSec); await runSelected(); }
     catch(e){ console.error(e); fileRes = null; setStatus('לא הצלחתי לנתח את הקובץ: ' + errText(e), true); }
   } else {
     offerFallback(file, decodeErr);
   }
-  $('pick').disabled = false; btn.disabled = false;
+  $('pick').disabled = false; syncMic();
 }
 
-function renderFile(){
-  const showAll = $('showAll').checked;
+function fmtMS(sec){ return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0'); }
+
+function rowsFor(items, labelOf, limit){
+  return items.slice(0, limit).map(([n, m, pk]) => {
+    const mp = Math.max(1, Math.round(m * 100)), pp = Math.round(pk * 100);
+    return `<div class="row"><div class="top"><span>${labelOf(n)}</span><span class="pct">ממוצע ${mp}% · שיא ${pp}%</span></div>
+            <div class="bar"><div style="width:${mp}%"></div></div></div>`;
+  }).join('');
+}
+
+function yamSection(showAll){
+  if (!fileRes){
+    return `<div class="mh"><b>מודל: YAMNet</b><span>🎤 מיקרופון · 📁 קובץ</span></div>
+            <button class="sec" data-act="yamnet">➕ נתח גם עם YAMNet</button>`;
+  }
   const { mean, peak, analyzedSec, totalSec } = fileRes;
   let musicMean = 0;
   const items = [];
@@ -561,31 +621,198 @@ function renderFile(){
     if (mean[i] >= 0.005 || peak[i] >= 0.1) items.push([name, mean[i], peak[i]]);
   }
   items.sort((a, b) => b[1] - a[1]);
-  const top = items.slice(0, 10);
-  const mm = Math.floor(analyzedSec / 60), ss = analyzedSec % 60;
-  let html = `<div class="tip" style="margin-bottom:4px">נותחו ${mm}:${String(ss).padStart(2,'0')} דקות` +
-             (totalSec > analyzedSec ? ' מתחילת הקובץ' : '') + ` · זיהוי מוזיקה כללי (ממוצע): ${Math.round(musicMean * 100)}%</div>`;
-  if (!top.length){
-    listEl.innerHTML = html + '<div class="empty">לא זוהו כלים בבירור בקובץ</div>';
-    return;
-  }
-  html += top.map(([n, m, pk]) => {
-    const label = HE[n] || n;
-    const mp = Math.max(1, Math.round(m * 100)), pp = Math.round(pk * 100);
-    return `<div class="row"><div class="top"><span>${label}</span><span class="pct">ממוצע ${mp}% · שיא ${pp}%</span></div>
-            <div class="bar"><div style="width:${mp}%"></div></div></div>`;
-  }).join('');
-  listEl.innerHTML = html;
+  let h = `<div class="mh"><b>מודל: YAMNet</b><span>📁 קובץ · נותחו ${fmtMS(analyzedSec)} דקות${totalSec > analyzedSec ? ' מתחילת הקובץ' : ''} · מוזיקה כללי: ${Math.round(musicMean * 100)}%</span></div>`;
+  h += items.length ? rowsFor(items, n => HE[n] || n, 10) : '<div class="empty">לא זוהו כלים בבירור</div>';
+  return h;
 }
 
+function astSection(showAll){
+  if (!astRes){
+    return `<div class="mh"><b>מודל: AST</b><span>📁 קובץ בלבד, לא למיקרופון · הורדה ראשונה של עשרות מגה</span></div>
+            <button class="sec" data-act="ast">➕ נתח גם עם AST</button>`;
+  }
+  const items = astRes.items.filter(([n, m, pk]) => (showAll || (!GENERIC.has(n) && INSTRUMENT_SET.has(n))) && (m >= 0.005 || pk >= 0.1))
+                            .sort((a, b) => b[1] - a[1]);
+  let h = `<div class="mh"><b>מודל: AST</b><span>📁 קובץ בלבד · נותחו ${fmtMS(astRes.sec)} דקות (${astRes.windows} חלונות של 10 שניות)</span></div>`;
+  h += items.length ? rowsFor(items, n => HE[n] || n, 10) : '<div class="empty">AST לא זיהה כלים בבירור</div>';
+  return h;
+}
+
+function clapSection(){
+  if (!clapRes){
+    return `<div class="mh"><b>מודל: CLAP</b><span>📁 קובץ בלבד, לא למיקרופון · הורדה ראשונה גדולה (מומלץ Wi-Fi)</span></div>
+            <div class="tip">רשימת כלים לבחירה (באנגלית, מופרדים בפסיקים):</div>
+            <input class="txt" id="clapLabels" value="${clapLabelsText.replace(/"/g, '&quot;')}">
+            <button class="sec" data-act="clap">➕ נתח גם עם CLAP</button>`;
+  }
+  let h = `<div class="mh"><b>מודל: CLAP</b><span>📁 קובץ בלבד · השוואה רק בין הכלים שברשימה · נותחו ${fmtMS(clapRes.sec)} דקות</span></div>`;
+  h += rowsFor(clapRes.items, n => CLAP_HE[n] || n, 8);
+  h += `<div class="tip">הציונים של CLAP הם חלוקה בין הכלים ברשימה בלבד, לכן הם תמיד מסתכמים ל-100% ואינם ניתנים להשוואה ישירה ל-YAMNet או AST.</div>`;
+  return h;
+}
+
+function renderFile(){
+  const showAll = $('showAll').checked;
+  const secs = { yamnet: () => yamSection(showAll), ast: () => astSection(showAll), clap: () => clapSection() };
+  const order = [selModel, ...['yamnet', 'ast', 'clap'].filter(k => k !== selModel)];
+  listEl.innerHTML = order.map(k => secs[k]()).join('');
+}
+
+// ---------- AST ו-CLAP דרך Transformers.js ----------
+async function loadTfm(){
+  if (!tfmPromise){
+    tfmPromise = (async () => {
+      const urls = ['https://cdn.jsdelivr.net/npm/@huggingface/transformers@3',
+                    'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.0.2'];
+      let last;
+      for (const u of urls){
+        try{ return await import(u); }catch(e){ last = e; }
+      }
+      throw last || new Error('לא הצלחתי לטעון את ספריית Transformers.js');
+    })();
+    tfmPromise.catch(() => { tfmPromise = null; });
+  }
+  return tfmPromise;
+}
+
+function resampleToRate(mono, srcSr, dstSr){
+  if (srcSr === dstSr) return mono;
+  const ratio = srcSr / dstSr;
+  const n = Math.floor(mono.length / ratio);
+  const out = new Float32Array(n);
+  if (ratio > 1){                       // הקטנת קצב: ממוצע
+    for (let i = 0; i < n; i++){
+      const a = Math.floor(i * ratio), b = Math.max(a + 1, Math.floor((i + 1) * ratio));
+      let sum = 0, c = 0;
+      for (let j = a; j < b && j < mono.length; j++){ sum += mono[j]; c++; }
+      out[i] = c ? sum / c : 0;
+    }
+  } else {                              // הגדלת קצב: אינטרפולציה לינארית
+    for (let i = 0; i < n; i++){
+      const pos = i * ratio, a = Math.floor(pos), f = pos - a;
+      const x0 = mono[a] || 0, x1 = mono[Math.min(a + 1, mono.length - 1)] || 0;
+      out[i] = x0 + (x1 - x0) * f;
+    }
+  }
+  return out;
+}
+
+const tick = () => new Promise(r => setTimeout(r, 0));
+
+async function runAst(){
+  setStatus('טוען ספריית ניתוח… (פעם ראשונה עלולה לקחת זמן)');
+  const T = await loadTfm();
+  if (!astPipe){
+    setStatus('מוריד מודל AST… (עשרות מגה, רק בפעם הראשונה)');
+    astPipe = await T.pipeline('audio-classification', 'Xenova/ast-finetuned-audioset-10-10-0.4593', {
+      dtype: 'q8',
+      progress_callback: p => { if (p && p.status === 'progress' && isFinite(p.progress)) setStatus('מוריד AST… ' + Math.round(p.progress) + '%'); }
+    });
+  }
+  const WINS = 160000;                                     // 10 שניות ב-16kHz
+  const maxS = Math.min(lastWave.length, EXTRA_MAX_SEC * TARGET_SR);
+  const sums = new Map(), peaks = new Map();
+  let n = 0;
+  const total = Math.max(1, Math.ceil((maxS - TARGET_SR) / WINS));
+  for (let s = 0; s + TARGET_SR <= maxS; s += WINS){
+    setStatus('AST מנתח… חלון ' + (n + 1) + ' מתוך ' + total);
+    await tick();
+    const piece = lastWave.slice(s, Math.min(maxS, s + WINS));
+    const out = await astPipe(piece, { top_k: 527 });
+    for (const { label, score } of out){
+      sums.set(label, (sums.get(label) || 0) + score);
+      if (score > (peaks.get(label) || 0)) peaks.set(label, score);
+    }
+    n++;
+  }
+  if (!n) throw new Error('אין מספיק אודיו לניתוח');
+  const items = [];
+  for (const [label, sm] of sums) items.push([label, sm / n, peaks.get(label)]);
+  astRes = { items, windows: n, sec: Math.round(maxS / TARGET_SR) };
+  setStatus('סיימתי לנתח עם AST');
+}
+
+async function runClap(){
+  const labels = clapLabelsText.split(',').map(x => x.trim()).filter(Boolean);
+  if (labels.length < 2) throw new Error('צריך לפחות שני כלים ברשימה');
+  setStatus('טוען ספריית ניתוח… (פעם ראשונה עלולה לקחת זמן)');
+  const T = await loadTfm();
+  if (!clapPipe){
+    setStatus('מוריד מודל CLAP… (הורדה גדולה, רק בפעם הראשונה)');
+    clapPipe = await T.pipeline('zero-shot-audio-classification', 'Xenova/clap-htsat-unfused', {
+      dtype: 'q8',
+      progress_callback: p => { if (p && p.status === 'progress' && isFinite(p.progress)) setStatus('מוריד CLAP… ' + Math.round(p.progress) + '%'); }
+    });
+  }
+  const CLAP_SR = 48000, WINS = 10 * CLAP_SR;
+  const wave48 = resampleToRate(lastMono, lastSr, CLAP_SR);
+  const maxS = Math.min(wave48.length, EXTRA_MAX_SEC * CLAP_SR);
+  const sums = new Map(), peaks = new Map();
+  let n = 0;
+  const total = Math.max(1, Math.ceil((maxS - CLAP_SR) / WINS));
+  for (let s = 0; s + CLAP_SR <= maxS; s += WINS){
+    setStatus('CLAP מנתח… חלון ' + (n + 1) + ' מתוך ' + total);
+    await tick();
+    const piece = wave48.slice(s, Math.min(maxS, s + WINS));
+    const out = await clapPipe(piece, labels);
+    for (const { label, score } of out){
+      sums.set(label, (sums.get(label) || 0) + score);
+      if (score > (peaks.get(label) || 0)) peaks.set(label, score);
+    }
+    n++;
+  }
+  if (!n) throw new Error('אין מספיק אודיו לניתוח');
+  const items = [];
+  for (const [label, sm] of sums) items.push([label, sm / n, peaks.get(label)]);
+  items.sort((a, b) => b[1] - a[1]);
+  clapRes = { items, windows: n, sec: Math.round(maxS / CLAP_SR) };
+  setStatus('סיימתי לנתח עם CLAP');
+}
+
+function setBusy(b){
+  $('pick').disabled = b; if (b) btn.disabled = true; else syncMic();
+  listEl.querySelectorAll('[data-act]').forEach(x => x.disabled = b);
+}
+
+async function runExtra(kind){
+  if (!lastWave || extraBusy) return;
+  extraBusy = true; setBusy(true);
+  try{
+    if (kind === 'yamnet') await runYamnetFile(); else if (kind === 'ast') await runAst(); else await runClap();
+    renderFile();
+  }catch(e){
+    console.error(e);
+    setStatus('ניתוח ' + kind.toUpperCase() + ' נכשל: ' + errText(e), true);
+  }
+  extraBusy = false; setBusy(false);
+}
+
+listEl.addEventListener('click', e => {
+  const b = e.target.closest && e.target.closest('[data-act]');
+  if (b && !b.disabled) runExtra(b.getAttribute('data-act'));
+});
+listEl.addEventListener('input', e => {
+  if (e.target && e.target.id === 'clapLabels') clapLabelsText = e.target.value;
+});
+
+document.querySelectorAll('#modelSel input').forEach(inp => inp.addEventListener('change', () => {
+  selModel = inp.value;
+  document.querySelectorAll('#modelSel label').forEach(l => l.classList.toggle('on', l.querySelector('input').checked));
+  if (selModel !== 'yamnet' && running) stop();
+  syncMic();
+  if (lastWave && !running) renderFile();
+}));
 $('pick').addEventListener('click', () => $('file').click());
 $('file').addEventListener('change', e => {
   const f = e.target.files && e.target.files[0];
   e.target.value = '';
-  if (f && model) analyzeFile(f);
+  if (!f) return;
+  if (selModel === 'yamnet' && !model){ setStatus('מודל YAMNet עדיין לא נטען. חכה לסטטוס "מוכן" או בחר מודל אחר.', true); return; }
+  analyzeFile(f);
 });
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
+$('pick').disabled = false;
 loadModel();
 </script>
 </body>
